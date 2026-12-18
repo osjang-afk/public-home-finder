@@ -661,32 +661,77 @@ async function loadFirestoreNotices() {
   });
 }
 
+// 지역 이름을 공공주택알리미와 같은 정식 명칭으로 맞춤 (예: "서울" → "서울특별시")
+const PROVINCE_FULL = {
+  서울: '서울특별시', 부산: '부산광역시', 대구: '대구광역시', 인천: '인천광역시', 광주: '광주광역시',
+  대전: '대전광역시', 울산: '울산광역시', 세종: '세종특별자치시', 경기: '경기도', 강원: '강원특별자치도',
+  충북: '충청북도', 충남: '충청남도', 전북: '전북특별자치도', 전남: '전라남도', 경북: '경상북도',
+  경남: '경상남도', 제주: '제주특별자치도',
+};
+const PROVINCE_ALIAS = {
+  충청북도: '충북', 충청남도: '충남', 전라북도: '전북', 전북특별자치도: '전북',
+  전라남도: '전남', 경상북도: '경북', 경상남도: '경남',
+};
+function normalizeProvince(s) {
+  const first = String(s || '').trim().split(/\s+/)[0];
+  if (!first) return '';
+  return PROVINCE_FULL[PROVINCE_ALIAS[first] || first.slice(0, 2)] || first;
+}
+
+async function fetchApplyhome(endpoint) {
+  const sixMonthsAgo = new Date();
+  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+  const gteDate = sixMonthsAgo.toISOString().slice(0, 10);
+  const base = `${APPLYHOME_BASE}/${endpoint}?page=1&perPage=300&serviceKey=${encodeURIComponent(APPLYHOME_KEY)}`;
+  let res = await fetch(`${base}&cond%5BRCRIT_PBLANC_DE%3A%3AGTE%5D=${gteDate}`);
+  if (!res.ok && res.status === 400) res = await fetch(base); // 날짜 조건을 지원하지 않으면 조건 없이 다시 요청
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const json = await res.json();
+  return json.data || [];
+}
+
+function pick(r, ...keys) {
+  for (const k of keys) if (r[k]) return String(r[k]);
+  return '';
+}
+
 async function loadApplyhomeNotices() {
-  try {
-    const sixMonthsAgo = new Date();
-    sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-    const gteDate = sixMonthsAgo.toISOString().slice(0, 10);
-    const url = `${APPLYHOME_BASE}/getAPTLttotPblancDetail?page=1&perPage=300&cond%5BRCRIT_PBLANC_DE%3A%3AGTE%5D=${gteDate}&serviceKey=${encodeURIComponent(APPLYHOME_KEY)}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
-    const rows = json.data || [];
-    return rows.map(r => ({
-      id: `apply:${r.HOUSE_MANAGE_NO}:${r.PBLANC_NO}`,
+  const [apt, remndr] = await Promise.all([
+    fetchApplyhome('getAPTLttotPblancDetail').catch(err => {
+      console.error('청약홈 분양 데이터를 불러오지 못했습니다:', err); return [];
+    }),
+    fetchApplyhome('getRemndrLttotPblancDetail').catch(err => {
+      console.error('청약홈 무순위·잔여세대 데이터를 불러오지 못했습니다:', err); return [];
+    }),
+  ]);
+  const aptNotices = apt.map(r => ({
+    id: `apply:${r.HOUSE_MANAGE_NO}:${r.PBLANC_NO}`,
+    title: r.HOUSE_NM || '',
+    corporation: classifyApplyhomeCorp(r.BSNS_MBY_NM),
+    type: [r.HOUSE_DTL_SECD_NM, r.HOUSE_SECD_NM].filter(Boolean).join(' ') || '청약',
+    region: normalizeProvince(r.SUBSCRPT_AREA_CODE_NM || r.HSSPLY_ADRES),
+    startDate: r.RCEPT_BGNDE || '',
+    endDate: r.RCEPT_ENDDE || '',
+    state: '', announcementType: '', supplyTargets: [],
+    isApplyhome: true, applyhomeKind: '분양',
+    applyhomeUrl: r.PBLANC_URL || '',
+  }));
+  const remndrNotices = remndr.map(r => {
+    const startDate = pick(r, 'SUBSCRPT_RCEPT_BGNDE', 'GNRL_RCEPT_BGNDE', 'RCEPT_BGNDE', 'SPSPLY_RCEPT_BGNDE');
+    const endDate = pick(r, 'SUBSCRPT_RCEPT_ENDDE', 'GNRL_RCEPT_ENDDE', 'RCEPT_ENDDE', 'SPSPLY_RCEPT_ENDDE') || startDate;
+    return {
+      id: `remndr:${r.HOUSE_MANAGE_NO}:${r.PBLANC_NO}`,
       title: r.HOUSE_NM || '',
       corporation: classifyApplyhomeCorp(r.BSNS_MBY_NM),
-      type: [r.HOUSE_DTL_SECD_NM, r.HOUSE_SECD_NM].filter(Boolean).join(' ') || '청약',
-      region: r.SUBSCRPT_AREA_CODE_NM || '',
-      startDate: r.RCEPT_BGNDE || '',
-      endDate: r.RCEPT_ENDDE || '',
+      type: r.HOUSE_SECD_NM || '무순위·잔여세대',
+      region: normalizeProvince(r.SUBSCRPT_AREA_CODE_NM || r.HSSPLY_ADRES),
+      startDate, endDate,
       state: '', announcementType: '', supplyTargets: [],
-      isApplyhome: true,
+      isApplyhome: true, applyhomeKind: '무순위·잔여',
       applyhomeUrl: r.PBLANC_URL || '',
-    }));
-  } catch (err) {
-    console.error('청약홈 데이터를 불러오지 못했습니다:', err);
-    return [];
-  }
+    };
+  }).filter(n => n.endDate); // 접수일이 없는 공고는 마감 여부를 알 수 없어 뺌
+  return [...aptNotices, ...remndrNotices];
 }
 
 async function loadNotices() {
@@ -698,7 +743,7 @@ async function loadNotices() {
     ]);
     notices = [...firestoreNotices, ...applyhomeNotices];
     populateProvinceOptions();
-    setStatus(`총 ${notices.length}건의 공고를 불러왔습니다. (진행중 ${notices.filter(isOpen).length}건, 청약홈 ${applyhomeNotices.length}건)`);
+    setStatus(`총 ${notices.length}건의 공고를 불러왔습니다. (진행중 ${notices.filter(isOpen).length}건, 청약홈 분양 ${applyhomeNotices.filter(n => n.applyhomeKind === '분양').length}건 · 무순위·잔여 ${applyhomeNotices.filter(n => n.applyhomeKind !== '분양').length}건)`);
     runSearch();
   } catch (err) {
     setStatus('데이터를 불러오지 못했습니다: ' + err.message + ' (네트워크 연결을 확인하세요)');
@@ -765,7 +810,7 @@ function renderExcludeToggle(id) {
 function renderCard(n, opts) {
   const tagBadges = (opts.matchedTags || []).map(t => `<span class="badge tag">${TAG_LABELS[t] || t}</span>`).join('');
   const ck = corpKey(n.corporation);
-  const sourceBadge = n.isApplyhome ? `<span class="badge" style="background:var(--good-bg);color:var(--good);">청약홈 분양</span>` : '';
+  const sourceBadge = n.isApplyhome ? `<span class="badge" style="background:var(--good-bg);color:var(--good);">청약홈 ${escapeHTML(n.applyhomeKind || '분양')}</span>` : '';
   const detailLink = n.isApplyhome ? '' : `<a class="btn-detail" data-id="${escapeHTML(n.id)}">상세보기 (설명·이미지·공고문) →</a>`;
   const originLink = n.isApplyhome
     ? (n.applyhomeUrl ? `<a class="notice-link" href="${escapeHTML(n.applyhomeUrl)}" target="_blank" rel="noopener">공고문 보기 →</a>` : '')

@@ -859,7 +859,7 @@ function runSearch() {
 }
 
 function renderExcludedPanel() {
-  const excludedNotices = notices.filter(n => excludedIds.has(n.id));
+  const excludedNotices = notices.filter(n => excludedIds.has(n.id) && isOpen(n)); // 마감된 공고는 숨김
   document.getElementById('excludedCount').textContent = excludedNotices.length;
   document.getElementById('toggleExcludedPanel').textContent = showExcludedPanel ? '목록 숨기기' : '목록 보기';
   const panel = document.getElementById('excludedList');
@@ -874,7 +874,7 @@ function renderExcludedPanel() {
 function renderFavoritePanel() {
   const deadlineKey = n => { const d = daysLeft(n); return d === null ? 9999 : d; };
   const favoriteNotices = notices
-    .filter(n => favoriteIds.has(n.id))
+    .filter(n => favoriteIds.has(n.id) && isOpen(n)) // 마감된 공고는 숨김
     .sort((a, b) => deadlineKey(a) - deadlineKey(b));
   document.getElementById('favoriteCount').textContent = `${favoriteNotices.length}건`;
   document.getElementById('favoriteNavCount').textContent = favoriteNotices.length;
